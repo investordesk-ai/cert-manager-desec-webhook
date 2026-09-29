@@ -1,11 +1,17 @@
 package solver
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/cert-manager/cert-manager/pkg/issuer/acme/dns/util"
+	"github.com/nrdcg/desec"
 )
 
 // Tests if the Subdomain FQDN replacement logic works
@@ -110,3 +116,84 @@ func TestRemoveRecordNoChange(t *testing.T) {
 		t.Fatalf("unexpected records: got %v", records)
 	}
 }
+
+// Starts a fake deSEC API that returns the given existing TXT RRset and records the body of each PATCH
+func newFakeDeSEC(t *testing.T, existing desec.RRSet) (*desec.Client, chan map[string]any) {
+	t.Helper()
+
+	patches := make(chan map[string]any, 1)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(existing)
+		case http.MethodPatch:
+			body, _ := io.ReadAll(r.Body)
+			sent := map[string]any{}
+			_ = json.Unmarshal(body, &sent)
+			patches <- sent
+			_ = json.NewEncoder(w).Encode(existing)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	client := desec.New("test-token", desec.ClientOptions{HTTPClient: server.Client()})
+	client.BaseURL = server.URL + "/"
+
+	return client, patches
+}
+
+// Tests that adding a second challenge value to an existing TXT RRset repeats its subname, which deSEC requires
+func TestUpsertTXTRecordSendsSubname(t *testing.T) {
+	existing := desec.RRSet{
+		Domain:  "acme.example.com",
+		SubName: "_acme-challenge",
+		Type:    txtRecordType,
+		Records: []string{`"token-a"`},
+		TTL:     3600,
+	}
+	client, patches := newFakeDeSEC(t, existing)
+
+	err := upsertTXTRecord(context.Background(), client, desec.RRSet{
+		Domain:  "acme.example.com",
+		SubName: "_acme-challenge",
+		Type:    txtRecordType,
+		Records: []string{`"token-b"`},
+		TTL:     3600,
+	})
+	if err != nil {
+		t.Fatalf("upsertTXTRecord returned an error: %v", err)
+	}
+
+	sent := <-patches
+	if sent["subname"] != "_acme-challenge" {
+		t.Fatalf("PATCH sent subname %q, want %q", sent["subname"], "_acme-challenge")
+	}
+}
+
+// Tests that removing one challenge value from an existing TXT RRset repeats its subname, which deSEC requires
+func TestRemoveTXTRecordSendsSubname(t *testing.T) {
+	existing := desec.RRSet{
+		Domain:  "acme.example.com",
+		SubName: "_acme-challenge",
+		Type:    txtRecordType,
+		Records: []string{`"token-a"`, `"token-b"`},
+		TTL:     3600,
+	}
+	client, patches := newFakeDeSEC(t, existing)
+
+	err := removeTXTRecord(context.Background(), client, "acme.example.com", "_acme-challenge", `"token-b"`)
+	if err != nil {
+		t.Fatalf("removeTXTRecord returned an error: %v", err)
+	}
+
+	sent := <-patches
+	if sent["subname"] != "_acme-challenge" {
+		t.Fatalf("PATCH sent subname %q, want %q", sent["subname"], "_acme-challenge")
+	}
+}
+
